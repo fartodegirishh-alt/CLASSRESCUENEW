@@ -1,0 +1,6 @@
+{
+  "name": "ClassRescue",
+  "description": "AI-powered college timetable disruption analysis and clash-free rescheduling dashboard for JSPM's RSCOE, Pune.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
