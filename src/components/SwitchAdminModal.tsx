@@ -1,11 +1,17 @@
 import { useState } from 'react';
 import { AlertCircle, Eye, EyeOff, Loader2, X } from 'lucide-react';
 import { FACULTY_NAMES } from '../data/initialData';
+import {
+  isJsonResponse,
+  localCreateAccount,
+  localLogin,
+} from '../lib/localAuthStore';
 import { AdminUser, UserRole } from '../types/timetable';
 
 interface SwitchAdminModalProps {
   currentAdmin: AdminUser;
   authToken: string | null;
+  backendAvailable: boolean;
   onClose: () => void;
   onSwitched: (token: string, admin: AdminUser) => void;
   onAccountCreated?: (admin: AdminUser) => void;
@@ -14,6 +20,7 @@ interface SwitchAdminModalProps {
 export function SwitchAdminModal({
   currentAdmin,
   authToken,
+  backendAvailable,
   onClose,
   onSwitched,
   onAccountCreated,
@@ -55,6 +62,47 @@ export function SwitchAdminModal({
     }
 
     setIsSubmitting(true);
+
+    const runLocalAction = async () => {
+      if (tab === 'add') {
+        const result = await localCreateAccount({
+          name: trimmedName,
+          email: trimmedEmail,
+          password,
+          role,
+          facultyName: role !== 'admin' ? facultyName : undefined,
+          switchNow,
+        });
+        if (!result.ok) {
+          setError(result.error);
+          setIsSubmitting(false);
+          return;
+        }
+        if (!switchNow) {
+          onAccountCreated?.(result.admin);
+          onClose();
+          return;
+        }
+        onSwitched(result.token!, result.admin);
+        onClose();
+        return;
+      }
+
+      const result = await localLogin({ email: trimmedEmail, password });
+      if (!result.ok) {
+        setError(result.error);
+        setIsSubmitting(false);
+        return;
+      }
+      onSwitched(result.token, result.admin);
+      onClose();
+    };
+
+    if (!backendAvailable) {
+      await runLocalAction();
+      return;
+    }
+
     try {
       const endpoint = tab === 'add' ? '/api/auth/admins' : '/api/auth/login';
       const body =
@@ -73,10 +121,16 @@ export function SwitchAdminModal({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'application/json',
           ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         },
         body: JSON.stringify(body),
       });
+
+      if (!isJsonResponse(res) || res.status === 404 || res.status === 405) {
+        await runLocalAction();
+        return;
+      }
 
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
@@ -105,8 +159,7 @@ export function SwitchAdminModal({
       onSwitched(data.token, data.admin);
       onClose();
     } catch {
-      setError('Unable to reach server. Please try again.');
-      setIsSubmitting(false);
+      await runLocalAction();
     }
   };
 

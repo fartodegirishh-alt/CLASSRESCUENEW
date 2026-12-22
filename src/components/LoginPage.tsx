@@ -1,15 +1,28 @@
 import { useState } from 'react';
 import { AlertCircle, Eye, EyeOff, Loader2, Lock } from 'lucide-react';
 import { COLLEGE_INFO } from '../data/initialData';
+import {
+  isJsonResponse,
+  localLogin,
+  localSetupAdmin,
+} from '../lib/localAuthStore';
 import { AdminUser } from '../types/timetable';
 
 interface LoginPageProps {
   mode: 'env_passcode' | 'setup_required' | 'login';
+  backendAvailable: boolean;
+  onBackendUnavailable: () => void;
   onAuthenticated: (token: string, admin: AdminUser) => void;
   initialError?: string | null;
 }
 
-export function LoginPage({ mode, onAuthenticated, initialError }: LoginPageProps) {
+export function LoginPage({
+  mode,
+  backendAvailable,
+  onBackendUnavailable,
+  onAuthenticated,
+  initialError,
+}: LoginPageProps) {
   const isSetup = mode === 'setup_required';
   const isEnvPasscode = mode === 'env_passcode';
 
@@ -53,6 +66,26 @@ export function LoginPage({ mode, onAuthenticated, initialError }: LoginPageProp
     }
 
     setIsSubmitting(true);
+
+    const runLocalFallback = async () => {
+      const result = isSetup
+        ? await localSetupAdmin({ name: trimmedName, email: trimmedEmail, password })
+        : await localLogin({ email: trimmedEmail, password });
+
+      if (!result.ok) {
+        setError(result.error);
+        setIsSubmitting(false);
+        return;
+      }
+      onBackendUnavailable();
+      onAuthenticated(result.token, result.admin);
+    };
+
+    if (!backendAvailable) {
+      await runLocalFallback();
+      return;
+    }
+
     try {
       const endpoint = isSetup ? '/api/auth/setup' : '/api/auth/login';
       const body = isSetup
@@ -65,9 +98,14 @@ export function LoginPage({ mode, onAuthenticated, initialError }: LoginPageProp
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(body),
       });
+
+      if (!isJsonResponse(res) || res.status === 404 || res.status === 405) {
+        await runLocalFallback();
+        return;
+      }
 
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
@@ -83,8 +121,7 @@ export function LoginPage({ mode, onAuthenticated, initialError }: LoginPageProp
 
       onAuthenticated(data.token, data.admin);
     } catch {
-      setError('Unable to reach the server. Please try again.');
-      setIsSubmitting(false);
+      await runLocalFallback();
     }
   };
 
@@ -302,7 +339,14 @@ export function LoginPage({ mode, onAuthenticated, initialError }: LoginPageProp
 
             {isSetup && (
               <p className="mt-5 text-xs leading-relaxed text-slate-500">
-                Your password is hashed on the server before storage and this setup form locks automatically once claimed.
+                {backendAvailable
+                  ? 'Your password is hashed on the server before storage and this setup form locks automatically once claimed.'
+                  : 'Static hosting detected (no backend server). Your password is hashed locally in this browser with PBKDF2 so accounts and leave requests work immediately on Netlify.'}
+              </p>
+            )}
+            {!isSetup && !backendAvailable && (
+              <p className="mt-5 text-xs leading-relaxed text-slate-500">
+                Running in browser-local mode because this static host has no Express backend. Use the account you created in this browser.
               </p>
             )}
           </div>

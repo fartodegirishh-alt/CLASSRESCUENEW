@@ -28,6 +28,14 @@ import {
 import { validateTimetable } from './lib/clashDetection';
 import { runLocalFallbackParser } from './lib/fallbackParser';
 import { analyzeLeaveImpact } from './lib/leaveAnalysis';
+import {
+  detectBackendAndAuthStatus,
+  getLocalAuthStatus,
+  isJsonResponse,
+  localDecideLeaveRequest,
+  localGetLeaveRequests,
+  localSubmitLeaveRequest,
+} from './lib/localAuthStore';
 import { resolveDisruption } from './lib/resolutionEngine';
 import {
   AdminUser,
@@ -80,6 +88,7 @@ const SECTION_TITLES: Record<NavSection, { title: string; subtitle: string }> = 
 
 export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
+  const [backendAvailable, setBackendAvailable] = useState(true);
   const [authMode, setAuthMode] = useState<'env_passcode' | 'setup_required' | 'login'>('setup_required');
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
@@ -99,36 +108,46 @@ export default function App() {
   const [banner, setBanner] = useState<BannerNotification | null>(null);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
 
-  const fetchLeaveRequests = async (token: string | null) => {
-    if (!token) {
+  const fetchLeaveRequests = async (
+    token: string | null,
+    user: AdminUser | null,
+    useBackend: boolean
+  ) => {
+    if (!token || !user) {
       setLeaveRequests([]);
+      return;
+    }
+    if (!useBackend) {
+      setLeaveRequests(localGetLeaveRequests(user));
       return;
     }
     try {
       const res = await fetch('/api/leave-requests', {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
       });
+      if (!isJsonResponse(res) || res.status === 404 || res.status === 405) {
+        setLeaveRequests(localGetLeaveRequests(user));
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as { requests?: LeaveRequest[] };
       if (Array.isArray(data.requests)) {
         setLeaveRequests(data.requests);
       }
     } catch {
-      // Ignore transient fetch errors
+      setLeaveRequests(localGetLeaveRequests(user));
     }
   };
 
   useEffect(() => {
     let active = true;
 
-    Promise.all([
-      fetch('/api/health').then((res) => res.json()).catch(() => ({ geminiConfigured: false })),
-      fetch('/api/auth/status').then((res) => res.json()).catch(() => ({ mode: 'setup_required', session: null })),
-    ]).then(([healthData, authData]: [{ geminiConfigured?: boolean }, AuthStatusResponse]) => {
+    detectBackendAndAuthStatus().then(({ backendAvailable: ok, geminiConfigured: hasGemini, authStatus }) => {
       if (!active) return;
-      setGeminiConfigured(Boolean(healthData.geminiConfigured));
-      if (authData.mode) setAuthMode(authData.mode);
-      if (authData.session) setAdminUser(authData.session);
+      setBackendAvailable(ok);
+      setGeminiConfigured(hasGemini);
+      setAuthMode(authStatus.mode);
+      if (authStatus.session) setAdminUser(authStatus.session);
       setAuthLoading(false);
     });
 
@@ -138,8 +157,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void fetchLeaveRequests(authToken);
-  }, [authToken]);
+    void fetchLeaveRequests(authToken, adminUser, backendAvailable);
+  }, [authToken, adminUser, backendAvailable]);
 
   const handleAuthenticated = (token: string, admin: AdminUser) => {
     setAuthToken(token);
@@ -150,7 +169,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    if (authToken) {
+    if (authToken && backendAvailable) {
       await fetch('/api/auth/logout', {
         method: 'POST',
         headers: { Authorization: `Bearer ${authToken}` },
@@ -161,12 +180,28 @@ export default function App() {
     setLeaveRequests([]);
     setSwitchModalOpen(false);
     setBanner(null);
-    fetch('/api/auth/status')
-      .then((res) => res.json())
-      .then((data: AuthStatusResponse) => {
-        if (data.mode) setAuthMode(data.mode);
+
+    if (!backendAvailable) {
+      setAuthMode(getLocalAuthStatus().mode);
+      return;
+    }
+
+    fetch('/api/auth/status', { headers: { Accept: 'application/json' } })
+      .then((res) => {
+        if (!isJsonResponse(res)) {
+          setBackendAvailable(false);
+          setAuthMode(getLocalAuthStatus().mode);
+          return null;
+        }
+        return res.json();
       })
-      .catch(() => {});
+      .then((data: AuthStatusResponse | null) => {
+        if (data?.mode) setAuthMode(data.mode);
+      })
+      .catch(() => {
+        setBackendAvailable(false);
+        setAuthMode(getLocalAuthStatus().mode);
+      });
   };
 
   const handleSwitchedAdmin = (token: string, admin: AdminUser) => {
@@ -196,16 +231,32 @@ export default function App() {
     untilHour: number;
     reason: string;
   }): Promise<string | null> => {
-    if (!authToken) return 'Your session expired. Please sign in again.';
+    if (!authToken || !adminUser) return 'Your session expired. Please sign in again.';
+
+    const submitLocal = () => {
+      const localRes = localSubmitLeaveRequest(adminUser, payload);
+      if (!localRes.ok) return localRes.error;
+      setLeaveRequests((prev) => [localRes.request, ...prev]);
+      return null;
+    };
+
+    if (!backendAvailable) {
+      return submitLocal();
+    }
+
     try {
       const res = await fetch('/api/leave-requests', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify(payload),
       });
+      if (!isJsonResponse(res) || res.status === 404 || res.status === 405) {
+        return submitLocal();
+      }
       const data = (await res.json().catch(() => ({}))) as {
         request?: LeaveRequest;
         error?: string;
@@ -216,7 +267,7 @@ export default function App() {
       setLeaveRequests((prev) => [data.request!, ...prev]);
       return null;
     } catch {
-      return 'Unable to reach server. Please try again.';
+      return submitLocal();
     }
   };
 
@@ -226,86 +277,137 @@ export default function App() {
     adminNote: string,
     impact: LeaveImpactAnalysis
   ) => {
-    if (!authToken) return;
-    try {
-      const res = await fetch(`/api/leave-requests/${encodeURIComponent(request.id)}/decision`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
+    if (!authToken || !adminUser) return;
+
+    let savedRequest: LeaveRequest | null = null;
+
+    if (!backendAvailable) {
+      const localRes = localDecideLeaveRequest(adminUser, request.id, {
+        decision,
+        adminNote,
+        isCrucialDay: impact.isCrucialDay,
+        resolutionSummary: impact.proposals,
+      });
+      if (!localRes.ok) {
+        setBanner({
+          kind: 'error',
+          title: 'Could not save decision',
+          detail: localRes.error,
+        });
+        return;
+      }
+      savedRequest = localRes.request;
+    } else {
+      try {
+        const res = await fetch(`/api/leave-requests/${encodeURIComponent(request.id)}/decision`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            decision,
+            adminNote,
+            isCrucialDay: impact.isCrucialDay,
+            resolutionSummary: impact.proposals,
+          }),
+        });
+        if (!isJsonResponse(res) || res.status === 404 || res.status === 405) {
+          const localRes = localDecideLeaveRequest(adminUser, request.id, {
+            decision,
+            adminNote,
+            isCrucialDay: impact.isCrucialDay,
+            resolutionSummary: impact.proposals,
+          });
+          if (!localRes.ok) {
+            setBanner({
+              kind: 'error',
+              title: 'Could not save decision',
+              detail: localRes.error,
+            });
+            return;
+          }
+          savedRequest = localRes.request;
+        } else {
+          const data = (await res.json().catch(() => ({}))) as {
+            request?: LeaveRequest;
+            error?: string;
+          };
+          if (!res.ok || !data.request) {
+            setBanner({
+              kind: 'error',
+              title: 'Could not save decision',
+              detail: data.error || 'Please try again.',
+            });
+            return;
+          }
+          savedRequest = data.request;
+        }
+      } catch {
+        const localRes = localDecideLeaveRequest(adminUser, request.id, {
           decision,
           adminNote,
           isCrucialDay: impact.isCrucialDay,
           resolutionSummary: impact.proposals,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        request?: LeaveRequest;
-        error?: string;
-      };
-      if (!res.ok || !data.request) {
-        setBanner({
-          kind: 'error',
-          title: 'Could not save decision',
-          detail: data.error || 'Please try again.',
         });
-        return;
-      }
-
-      setLeaveRequests((prev) =>
-        prev.map((item) => (item.id === data.request!.id ? data.request! : item))
-      );
-
-      if (decision === 'approved') {
-        const result = resolveDisruption(
-          timetable,
-          constraints,
-          {
-            resource: request.facultyName,
-            resourceType: 'faculty',
-            unavailableFrom: String(request.fromHour),
-            unavailableUntil: String(request.untilHour),
-            affectedClasses: impact.proposals.map((p) => p.className),
-          },
-          `Approved leave for ${request.facultyName} Sir (${request.timeLabel}): ${request.reason}`,
-          'local_fallback'
-        );
-        setTimetable(result.timetable);
-        setConstraints(result.constraints);
-        setHistory((prev) => [result.historyItem, ...prev]);
-
-        if (impact.isCrucialDay) {
+        if (!localRes.ok) {
           setBanner({
             kind: 'error',
-            title: `Approved leave for ${request.facultyName} Sir with unresolved class(es)`,
-            detail: 'No substitute teacher was available on this crucial day. Affected classes are highlighted in red.',
+            title: 'Network error',
+            detail: 'Could not send decision to the server.',
           });
-        } else {
-          setBanner({
-            kind: 'success',
-            title: `Approved leave for ${request.facultyName} Sir & updated timetable`,
-            detail:
-              impact.proposals.length > 0
-                ? impact.proposals
-                    .map((p) => `${p.className} ${p.subject} → ${p.substituteFaculty}`)
-                    .join(' · ')
-                : 'No classes were affected during this window.',
-          });
+          return;
         }
+        savedRequest = localRes.request;
+      }
+    }
+
+    setLeaveRequests((prev) =>
+      prev.map((item) => (item.id === savedRequest!.id ? savedRequest! : item))
+    );
+
+    if (decision === 'approved') {
+      const result = resolveDisruption(
+        timetable,
+        constraints,
+        {
+          resource: request.facultyName,
+          resourceType: 'faculty',
+          unavailableFrom: String(request.fromHour),
+          unavailableUntil: String(request.untilHour),
+          affectedClasses: impact.proposals.map((p) => p.className),
+        },
+        `Approved leave for ${request.facultyName} Sir (${request.timeLabel}): ${request.reason}`,
+        'local_fallback'
+      );
+      setTimetable(result.timetable);
+      setConstraints(result.constraints);
+      setHistory((prev) => [result.historyItem, ...prev]);
+
+      if (impact.isCrucialDay) {
+        setBanner({
+          kind: 'error',
+          title: `Approved leave for ${request.facultyName} Sir with unresolved class(es)`,
+          detail: 'No substitute teacher was available on this crucial day. Affected classes are highlighted in red.',
+        });
       } else {
         setBanner({
-          kind: 'warning',
-          title: `Rejected leave request for ${request.facultyName} Sir`,
-          detail: adminNote || 'No timetable changes were applied.',
+          kind: 'success',
+          title: `Approved leave for ${request.facultyName} Sir & updated timetable`,
+          detail:
+            impact.proposals.length > 0
+              ? impact.proposals
+                  .map((p) => `${p.className} ${p.subject} → ${p.substituteFaculty}`)
+                  .join(' · ')
+              : 'No classes were affected during this window.',
         });
       }
-    } catch {
+    } else {
       setBanner({
-        kind: 'error',
-        title: 'Network error',
-        detail: 'Could not send decision to the server.',
+        kind: 'warning',
+        title: `Rejected leave request for ${request.facultyName} Sir`,
+        detail: adminNote || 'No timetable changes were applied.',
       });
     }
   };
@@ -344,55 +446,68 @@ export default function App() {
 
     let analysisResult: AnalysisResponse;
 
-    try {
-      const response = await fetch('/api/analyze-disruption', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
-        body: JSON.stringify({
-          message: query,
-          timetable,
-        }),
-      });
-
-      if (response.status === 401) {
-        setIsAnalysing(false);
-        setAuthToken(null);
-        setAdminUser(null);
-        setAuthError('Your session expired. Please sign in again.');
-        return;
-      }
-
-      if (response.ok) {
-        const data = (await response.json()) as AnalysisResponse;
-        analysisResult = data;
-      } else {
-        const errPayload = (await response.json().catch(() => ({}))) as {
-          error?: string;
-          fallbackEligible?: boolean;
-        };
-
-        if (response.status === 400 && errPayload.fallbackEligible === false) {
-          setBanner({
-            kind: 'error',
-            title: 'Invalid disruption input',
-            detail: errPayload.error || 'Please describe the disruption clearly.',
-          });
-          setIsAnalysing(false);
-          return;
-        }
-
-        const reason = errPayload.error || 'Gemini API endpoint returned an error.';
-        analysisResult = runLocalFallbackParser(query, timetable, reason);
-      }
-    } catch {
+    if (!backendAvailable) {
       analysisResult = runLocalFallbackParser(
         query,
         timetable,
-        'Unable to reach /api/analyze-disruption; switched to local fallback parser.'
+        'Running in static browser mode (no backend server); parsed using local fallback parser.'
       );
+    } else {
+      try {
+        const response = await fetch('/api/analyze-disruption', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify({
+            message: query,
+            timetable,
+          }),
+        });
+
+        if (!isJsonResponse(response) || response.status === 404 || response.status === 405) {
+          analysisResult = runLocalFallbackParser(
+            query,
+            timetable,
+            'Backend API endpoint not found on this host; switched to local fallback parser.'
+          );
+        } else if (response.status === 401) {
+          setIsAnalysing(false);
+          setAuthToken(null);
+          setAdminUser(null);
+          setAuthError('Your session expired. Please sign in again.');
+          return;
+        } else if (response.ok) {
+          const data = (await response.json()) as AnalysisResponse;
+          analysisResult = data;
+        } else {
+          const errPayload = (await response.json().catch(() => ({}))) as {
+            error?: string;
+            fallbackEligible?: boolean;
+          };
+
+          if (response.status === 400 && errPayload.fallbackEligible === false) {
+            setBanner({
+              kind: 'error',
+              title: 'Invalid disruption input',
+              detail: errPayload.error || 'Please describe the disruption clearly.',
+            });
+            setIsAnalysing(false);
+            return;
+          }
+
+          const reason = errPayload.error || 'Gemini API endpoint returned an error.';
+          analysisResult = runLocalFallbackParser(query, timetable, reason);
+        }
+      } catch {
+        analysisResult = runLocalFallbackParser(
+          query,
+          timetable,
+          'Unable to reach /api/analyze-disruption; switched to local fallback parser.'
+        );
+      }
     }
 
     setLastAnalysis(analysisResult);
@@ -497,6 +612,8 @@ export default function App() {
     return (
       <LoginPage
         mode={authMode}
+        backendAvailable={backendAvailable}
+        onBackendUnavailable={() => setBackendAvailable(false)}
         onAuthenticated={handleAuthenticated}
         initialError={authError}
       />
@@ -955,6 +1072,7 @@ export default function App() {
         <SwitchAdminModal
           currentAdmin={adminUser}
           authToken={authToken}
+          backendAvailable={backendAvailable}
           onClose={() => setSwitchModalOpen(false)}
           onSwitched={handleSwitchedAdmin}
           onAccountCreated={handleAccountCreated}
